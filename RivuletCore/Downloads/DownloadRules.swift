@@ -181,6 +181,26 @@ extension DownloadRules {
     }
 }
 
+extension DownloadRules {
+    /// How many episodes Download Next fetches from a show. The menu item names the number.
+    static let nextUnwatchedCount = 5
+
+    /// At most `count` episodes in playback order: the start (On Deck, else the episode in progress, else the
+    /// first unplayed), then the unplayed ones after it. Specials only when On Deck is one; empty when all are watched.
+    static func nextUnwatched(in episodes: [MediaItem], onDeck: MediaItem?, count: Int) -> [MediaItem] {
+        let ordered = EpisodePicker.inPlaybackOrder(episodes.filter { $0.kind == .episode })
+        func isSpecial(_ episode: MediaItem) -> Bool { episode.seasonNumber == 0 }
+        func isNext(_ episode: MediaItem) -> Bool { !episode.userState.isPlayed && !isSpecial(episode) }
+        var start: Int?
+        if let onDeck { start = ordered.firstIndex { $0.ref == onDeck.ref } }
+        if start == nil { start = ordered.firstIndex { $0.userState.isInProgress && !isSpecial($0) } }
+        if start == nil { start = ordered.firstIndex(where: isNext) }
+        guard count > 0, let start else { return [] }
+        let after = ordered[(start + 1)...].filter(isNext)
+        return Array(([ordered[start]] + after).prefix(count))
+    }
+}
+
 extension DownloadState {
     /// Completed, failed or paused by the user: nothing runs until the user acts.
     nonisolated var isSettled: Bool {

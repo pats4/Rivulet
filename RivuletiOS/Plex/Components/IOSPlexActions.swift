@@ -25,7 +25,7 @@ struct IOSPlexActions {
     var setWatchlisted: (MediaItem, Bool) -> Void = { _, _ in }
     /// Adds a movie or show to Favorites on its server, or removes it.
     var setFavorite: (MediaItem, Bool) -> Void = { _, _ in }
-    /// A movie or episode, or every episode of a season. Plex items only.
+    /// A movie or episode, every episode of a season, or a show's next unwatched episodes.
     var download: (MediaItem) -> Void = { _ in }
     /// A trailer or extra from a title's page.
     var playExtra: (MediaItemDetail.Extra) -> Void = { _ in }
@@ -250,6 +250,13 @@ private struct IOSPlexActionHost: ViewModifier {
         }
         if item.kind == .season {
             run(String(localized: "Couldn't Download Season")) { try await downloads.downloadSeason(item) }
+        } else if item.kind == .show {
+            run(String(localized: "Couldn't Download")) {
+                if try await downloads.downloadNextUnwatched(of: item) == 0 {
+                    failure = (String(localized: "Nothing Unwatched"),
+                               String(localized: "There are no unwatched episodes to download."))
+                }
+            }
         } else {
             downloads.download(item)
         }
@@ -413,6 +420,9 @@ extension IOSPlexItemMenu {
                 }
             } else if item.kind == .season {
                 Button("Download Season", systemImage: "arrow.down.circle") { actions.download(item) }
+            } else if item.kind == .show {
+                // The number is DownloadRules.nextUnwatchedCount.
+                Button("Download Next 5 Episodes", systemImage: "arrow.down.circle") { actions.download(item) }
             }
         }
     }

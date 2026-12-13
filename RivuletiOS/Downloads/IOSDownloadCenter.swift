@@ -291,6 +291,22 @@ final class IOSDownloadCenter: ObservableObject {
         }
     }
 
+    /// A show's next unwatched episodes (`DownloadRules.nextUnwatched`). One already on the device is
+    /// left as it is and a failed one retried, so asking again tops the show up. Returns how many it picked.
+    func downloadNextUnwatched(of show: MediaItem, quality: StreamingQuality? = nil) async throws -> Int {
+        guard let provider = registry.provider(for: show.ref.providerID) else { throw MediaProviderError.unreachable }
+        // Both at once; without On Deck the pick starts at the episode in progress.
+        async let detail = try? await provider.fullDetail(for: show.ref)
+        async let episodes = try await provider.allEpisodes(of: show.ref)
+        let all = try await episodes
+        let onDeck = (await detail)?.nextEpisode
+        let picks = DownloadRules.nextUnwatched(in: all, onDeck: onDeck, count: DownloadRules.nextUnwatchedCount)
+        for episode in picks {
+            download(episode, quality: quality)
+        }
+        return picks.count
+    }
+
     func retry(recordID id: String) {
         guard let record = record(id), case .failed = record.state else { return }
         authRetried.remove(id)
