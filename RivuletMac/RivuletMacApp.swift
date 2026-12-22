@@ -18,6 +18,12 @@ struct RivuletMacApp: App {
         MacDebugSeed.seedSession()
         #endif
         HostPlatform.installAppKit()
+        ClientHost.offline = DownloadOfflineHost()
+        DownloadHost.freeSpace = {
+            (try? $0.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
+        }
+        // Before the session below touches `MusicQueue.shared`.
+        MusicHost.installMac()
         ClientHost.prefetchImage = { _ = await MacArtworkCache.shared.image(for: $0) }
         // Order matters: identity and migration must land before anything
         // touches PlexAuthManager.shared (the session does) or builds a request.
@@ -41,6 +47,8 @@ struct RivuletMacApp: App {
         _ = LiveTVDataStore.shared
         CloudSync.shared.start()
         TipJar.start()
+        // Reattaches the background session and resumes unfinished downloads.
+        DownloadCenter.shared.start()
         LiveTVDataStore.shared.startBackgroundPreload()
 
         #if !DEBUG
@@ -71,7 +79,7 @@ struct RivuletMacApp: App {
         // One window: one player surface, and a rivulet:// link has one place to land.
         .defaultSize(width: 1280, height: 800)
         .commands {
-            MacShellCommands(browse: plex.browse)
+            MacShellCommands(browse: plex.browse, plex: plex)
             MacPlaybackCommands(playback: playback)
         }
 

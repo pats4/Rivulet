@@ -37,7 +37,7 @@ nonisolated enum SyncCatalog {
         "showLibraryRecommendations", "enablePersonalizedRecommendations", "showDiscoverTab", "showWatchlistTab", "showFavoritesTab", "showWatchTogetherTab",
         // Playback
         "autoplayLimit", "autoplayCountdown", "atTheCredits", "promptResumeOrRestart",
-        "continueWatchingInstantResume", "skipPreviewCarousel", "showPosterTitles", "useIntroDB", "cinemaTrailersCount",
+        "continueWatchingInstantResume", "pauseScreen", "hidePlaybackControlsOnStart", "themeMusic", "skipPreviewCarousel", "showPosterTitles", "useIntroDB", "cinemaTrailersCount", "playMoviePreRolls",
         "detailRatingSource", "generatedSubtitlesFallback",
         "showSkipIntro", "showSkipRecap", "showSkipAds",
         "autoSkipIntro", "autoSkipRecap", "autoSkipAds",
@@ -58,9 +58,9 @@ nonisolated enum SyncCatalog {
     /// Keys stored once per Plex Home profile (`_user_<id>`) or non-Plex server (`_provider_<id>`).
     static let profileFamilies: [String] = [
         "hiddenHomeRowIdentifiers", "homeRowOrder", "homeCollectionPins", "homePlaylistPins", "heroPlaylistPins",
-        "homeHeroSources", "showHomeFavoriteMovies", "showHomeFavoriteShows", "showHomeFavoriteChannels", "libraryCollectionPins",
-        "hiddenLibraryKeys", "hiddenSidebarLibraries", "libraryOrder", "libraryOrderAllServers", "librarySortOptions", "libraryViewMode", "libraryUnwatchedOnly",
-        "trackIntent.subtitle", "trackIntent.audio",
+        "homeHeroSources", "showHomeFavoriteMovies", "showHomeFavoriteShows", "showHomeFavoriteAlbums", "showHomeFavoriteChannels", "libraryCollectionPins",
+        "hiddenLibraryKeys", "hiddenSidebarLibraries", "sidebarLibraryOrder", "libraryOrder", "libraryOrderAllServers", "librarySortOptions", "libraryViewMode", "libraryUnwatchedOnly",
+        "trackIntent.subtitle", "trackIntent.subtitleResume", "trackIntent.audio",
     ]
 
     /// The words `DiagnosticsReport.settingsSnapshot` redacts by.

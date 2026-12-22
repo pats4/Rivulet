@@ -8,7 +8,7 @@ struct IOSShowSyncSheet: View {
     let show: MediaItem
     /// The sync being changed, nil for a new one.
     let sync: ShowSync?
-    @ObservedObject private var center = IOSShowSyncCenter.shared
+    @ObservedObject private var center = ShowSyncCenter.shared
     @Environment(\.dismiss) private var dismiss
     @State private var isOn: Bool
     @State private var count: Int?
@@ -22,7 +22,7 @@ struct IOSShowSyncSheet: View {
     init(show: MediaItem, sync: ShowSync?) {
         self.show = show
         self.sync = sync
-        let preferred = UserDefaults.standard.string(forKey: IOSDownloadCenter.qualityKey).flatMap(StreamingQuality.init(rawValue:))
+        let preferred = UserDefaults.standard.string(forKey: DownloadCenter.qualityKey).flatMap(StreamingQuality.init(rawValue:))
         // On for a new sync too: that is what opened the sheet, and nothing starts before Done.
         _isOn = State(initialValue: true)
         _count = State(initialValue: sync.map(\.count) ?? ShowSync.defaultCount)
@@ -61,7 +61,7 @@ struct IOSShowSyncSheet: View {
                     Section {
                         if isPlex {
                             Picker("Quality", selection: $quality) {
-                                ForEach(IOSDownloadCenter.qualityChoices, id: \.self) { Text($0.label).tag($0) }
+                                ForEach(DownloadCenter.qualityChoices, id: \.self) { Text($0.label).tag($0) }
                             }
                         } else {
                             LabeledContent("Quality", value: StreamingQuality.original.label)
@@ -154,9 +154,9 @@ struct IOSShowSyncSheet: View {
 struct IOSShowSyncRow: View {
     let sync: ShowSync
     let open: () -> Void
-    @ObservedObject private var center = IOSShowSyncCenter.shared
+    @ObservedObject private var center = ShowSyncCenter.shared
     /// Observed for the records' progress.
-    @EnvironmentObject private var downloads: IOSDownloadCenter
+    @EnvironmentObject private var downloads: DownloadCenter
     @State private var confirmingDelete = false
 
     private var status: String {
@@ -200,7 +200,7 @@ struct IOSShowSyncRow: View {
 
     private var label: some View {
         HStack(spacing: 14) {
-            IOSPlexImage(url: sync.posterFileName.map { IOSDownloadTransfer.directory.appending(path: $0) })
+            IOSPlexImage(url: sync.posterFileName.map { DownloadTransfer.directory.appending(path: $0) })
                 .frame(width: 56, height: 84)
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             VStack(alignment: .leading, spacing: 4) {
@@ -225,9 +225,9 @@ struct IOSShowSyncRow: View {
 struct IOSSyncedShowView: View {
     let syncID: String
     let title: String
-    @ObservedObject private var center = IOSShowSyncCenter.shared
+    @ObservedObject private var center = ShowSyncCenter.shared
     /// Observed for the records' progress.
-    @EnvironmentObject private var downloads: IOSDownloadCenter
+    @EnvironmentObject private var downloads: DownloadCenter
     @Environment(\.dismiss) private var dismiss
     @State private var editing: ShowSync?
 
@@ -299,7 +299,7 @@ struct IOSSyncedShowView: View {
 /// Sync Show for a show, or for an episode's or season's show. Absent where the show isn't known.
 struct IOSShowSyncButton: View {
     let item: MediaItem
-    @ObservedObject private var center = IOSShowSyncCenter.shared
+    @ObservedObject private var center = ShowSyncCenter.shared
     @EnvironmentObject private var browse: BrowseStore
     @Environment(\.plexActions) private var actions
 

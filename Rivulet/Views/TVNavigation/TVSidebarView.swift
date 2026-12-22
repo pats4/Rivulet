@@ -43,6 +43,8 @@ struct TVSidebarView: View {
     /// A profile was entered through the picker; any other close re-presents it.
     @State private var profileChosen = false
     @State private var showProfileSwitcher = false
+    /// A Jellyfin or Emby user was switched to from the panel: Home, not the reopened sidebar.
+    @State private var serverProfileSwitched = false
     /// The last profile entered, and the sidebar close a switch away from it asks for.
     @State private var lastProfileId: Int?
     @State private var sidebarCollapseRequest = 0
@@ -124,7 +126,7 @@ struct TVSidebarView: View {
             hiddenKeys: librarySettings.hiddenLibraryKeys,
             profileName: profileName,
             profileAvatar: profileManager.selectedUser?.thumb.flatMap { URL(string: $0) },
-            canSwitchProfile: profileManager.hasMultipleProfiles,
+            canSwitchProfile: profileManager.hasMultipleProfiles || ServerUserProfiles.canSwitch,
             hasMediaServer: isSignedInToAnyServer,
             playlistServers: PlaylistServer.current(visiblePlaylistProviders),
             nowPlaying: nowPlayingFeed.track)
@@ -152,7 +154,7 @@ struct TVSidebarView: View {
                 }
 
                 if newTab == .account {
-                    if profileManager.hasMultipleProfiles {
+                    if profileManager.hasMultipleProfiles || ServerUserProfiles.canSwitch {
                         showProfileSwitcher = true
                     }
                     return  // Never store .account — selectedTab stays unchanged
@@ -179,7 +181,8 @@ struct TVSidebarView: View {
             profilePanelOpen: showProfileSwitcher,
             profileRowRequest: sidebarProfileRowRequest,
             sections: shellSections,
-            content: { tab in contentViewController(for: tab) })
+            content: { tab in contentViewController(for: tab) },
+            hostedRoot: { tab in hostedRoot(for: tab) })
         .ignoresSafeArea()
         .onChange(of: selectedTab) { _, newTab in
             nestedNavState.isNested = false
@@ -206,6 +209,8 @@ struct TVSidebarView: View {
         .onChange(of: showProfileSwitcher) { _, shown in
             if shown {
                 switcherProfileId = profileManager.selectedUser?.id
+            } else if serverProfileSwitched {
+                serverProfileSwitched = false
             } else if switcherProfileId == profileManager.selectedUser?.id {
                 sidebarProfileRowRequest += 1
             }
@@ -279,7 +284,17 @@ struct TVSidebarView: View {
         .task(id: authManager.hasCredentials) {
             StartupTimer.mark("TVSidebar .task entry")
             guard authManager.hasCredentials else {
-                // No Plex account, so no profile gate: a Jellyfin or Emby link may open now (#763).
+                // No Plex account, so no Plex gate: a Jellyfin or Emby link may
+                // open now (#763), and the return picker has nothing to check (#929).
+                hasCheckedProfilePicker = true
+                // Jellyfin and Emby users are asked for at launch too, as Plex Home users are.
+                if profileManager.shouldAskWhoIsWatching(), ServerUserProfiles.canSwitch {
+                    isAwaitingProfileSelection = true
+                    profileManager.isPresentingLaunchPicker = true
+                    profileChosen = false
+                    showProfilePicker = true
+                    return
+                }
                 deepLinkHandler.isShellReady = true
                 return
             }
@@ -297,7 +312,7 @@ struct TVSidebarView: View {
                 if authManager.isContentWithheld {
                     // `needsProfileSelection` presents the picker; content loads after it.
                     return
-                } else if wantsPicker && profileManager.hasMultipleProfiles {
+                } else if wantsPicker && (profileManager.hasMultipleProfiles || ServerUserProfiles.canSwitch) {
                     // Stand the launch splash down so the picker is the top
                     // surface (otherwise it renders under the splash, which
                     // rides its 15s safety timeout because hubs, and thus
@@ -384,7 +399,17 @@ struct TVSidebarView: View {
         // What's New waits for the dismissal to finish: presented any sooner it
         // lands on the closing picker and leaves with it.
         .fullScreenCover(isPresented: $showProfilePicker, onDismiss: checkAndShowWhatsNew) {
-            ProfilePickerOverlay(isPresented: $showProfilePicker, onSelected: { profileChosen = true })
+            // Plex Home profiles first; Jellyfin and Emby users when Plex has none to switch to.
+            ProfilePickerOverlay(
+                isPresented: $showProfilePicker,
+                onSelected: { profileChosen = true },
+                showsServerUsers: !profileManager.hasMultipleProfiles,
+                onServerUserSwitched: {
+                    // A switch to another user arrives at Home, as a Plex one does.
+                    selectedTab = .home
+                    sidebarCollapseRequest += 1
+                }
+            )
         }
         .onChange(of: showProfilePicker) { _, isShowing in
             if !isShowing {
@@ -440,11 +465,22 @@ struct TVSidebarView: View {
         }
         // Compact profile switcher popup (from sidebar account tab)
         .fullScreenCover(isPresented: $showProfileSwitcher) {
-            ProfileSwitcherPopup(
-                isPresented: $showProfileSwitcher,
-                profileManager: profileManager
-            )
-            .presentationBackground(.clear)
+            // Plex Home profiles first; Jellyfin and Emby users when Plex has none to switch to.
+            if profileManager.hasMultipleProfiles {
+                ProfileSwitcherPopup(
+                    isPresented: $showProfileSwitcher,
+                    profileManager: profileManager
+                )
+                .presentationBackground(.clear)
+            } else {
+                ServerProfileSwitcherPopup(isPresented: $showProfileSwitcher) {
+                    // A switch to another user arrives at Home with the sidebar closed, as a Plex one does.
+                    serverProfileSwitched = true
+                    selectedTab = .home
+                    sidebarCollapseRequest += 1
+                }
+                .presentationBackground(.clear)
+            }
         }
     }
 
@@ -455,17 +491,18 @@ struct TVSidebarView: View {
     /// a profile is entered, and backing out re-presents the picker.
     private func presentProfilePickerOnReturn() {
         guard profileManager.profilePickerAfter != nil,
-              authManager.hasCredentials,
+              isSignedInToAnyServer,
               hasCheckedProfilePicker,
               !showProfilePicker,
               !profileManager.needsProfileSelection else { return }
 
         Task {
             // Home users are fetched late at launch; a quick return may beat them.
-            if !profileManager.hasLoadedProfiles {
+            if authManager.hasCredentials, !profileManager.hasLoadedProfiles {
                 await profileManager.fetchHomeUsers()
             }
-            guard profileManager.hasMultipleProfiles,
+            // Plex Home profiles, or the Jellyfin and Emby users the panel offers (#929).
+            guard profileManager.hasMultipleProfiles || ServerUserProfiles.canSwitch,
                   !showProfilePicker,
                   !profileManager.needsProfileSelection else { return }
 
@@ -685,7 +722,11 @@ struct TVSidebarView: View {
         default:
             break
         }
-        return RootShellHostingController(rootView: AnyView(tabContent(for: tab)))
+        return RootShellHostingController(rootView: hostedRoot(for: tab))
+    }
+
+    private func hostedRoot(for tab: SidebarTab) -> AnyView {
+        AnyView(tabContent(for: tab))
     }
 
     /// Settings tab content (`SettingsContainerViewController`).

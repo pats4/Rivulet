@@ -8,6 +8,7 @@ import SwiftUI
 struct MacDetailView: View {
     let item: MediaItem
     @EnvironmentObject private var browse: BrowseStore
+    @Environment(\.macActions) private var actions
 
     @State private var detail: MediaItemDetail?
     @State private var seasons: [MediaItem] = []
@@ -75,7 +76,8 @@ struct MacDetailView: View {
         if detail != nil || shown.overview != nil {
             summaryView.padding(.horizontal, MacMetrics.pageMargin)
         }
-        if isSeries { episodesSection }
+        // A catalog title (TMDB) has no seasons of its own to list.
+        if isSeries, !item.isMetadataOnly { episodesSection }
         MacDetailExtras(detail: detail?.adding(extras: seasonExtras))
         if !members.isEmpty {
             MacRail(title: String(localized: "In This Collection"), kind: .poster, items: members) { member, width in
@@ -102,7 +104,7 @@ struct MacDetailView: View {
                 Text(verbatim: tagline).font(.headline).foregroundStyle(.secondary)
             }
             if !summary.isEmpty {
-                (Text(verbatim: episode.map { $0.prefix + " " } ?? "").bold() + Text(verbatim: summary))
+                Text(AttributedString(boldPrefix: episode.map { $0.prefix + " " } ?? "", summary))
                     .font(.body)
                     .lineLimit(summaryExpanded ? nil : 4)
                     .textSelection(.enabled)
@@ -132,7 +134,16 @@ struct MacDetailView: View {
 
     private var episodesSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            seasonPicker.padding(.horizontal, MacMetrics.pageMargin)
+            HStack(spacing: 12) {
+                seasonPicker
+                if let season = currentSeason, browse.canDownload(season) {
+                    Button { actions.download(season) } label: { Image(systemName: "arrow.down.circle") }
+                        .buttonStyle(.borderless)
+                        .help("Download Season")
+                        .accessibilityLabel("Download Season")
+                }
+            }
+            .padding(.horizontal, MacMetrics.pageMargin)
             if episodesSeasonKey != seasonKey {
                 ProgressView().frame(maxWidth: .infinity).padding()
             } else if episodes.isEmpty {
@@ -195,6 +206,19 @@ struct MacDetailView: View {
 
     private func load() async {
         do {
+            // A title on no server, from a catalog (TMDB), is that catalog's detail alone, as on tvOS.
+            if browse.provider(for: item.ref.providerID) == nil,
+               let source = MetadataSourceRegistry.shared.source(for: item.ref.providerID) {
+                // TMDB answers every failure, a cancelled request included, with "not found".
+                guard let loaded = try? await source.itemDetail(item.ref) else {
+                    if !Task.isCancelled { error = String(localized: "Try again in a moment.") }
+                    return
+                }
+                detail = loaded
+                error = nil
+                loadedRevision = browse.watchStateRevision
+                return
+            }
             let provider = try browse.provider(for: item.ref)
             let loaded = try await provider.fullDetail(for: item.ref)
             detail = loaded

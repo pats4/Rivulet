@@ -114,6 +114,15 @@ final class RootShellViewController: UIViewController {
         sidebar.view.isUserInteractionEnabled = false
         if let pendingSections { sidebar.setSections(pendingSections) }
 
+        // Above the content and the sidebar; a presented player covers it.
+        let loadingPill = LoadingPillView()
+        loadingPill.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(loadingPill)
+        NSLayoutConstraint.activate([
+            loadingPill.topAnchor.constraint(equalTo: view.topAnchor, constant: 40),
+            loadingPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+        ])
+
         sidebar.onTabSelected = { [weak self] tab in
             guard let self else { return }
             // The profile row opens the switcher; it has no content to mount.
@@ -199,14 +208,12 @@ final class RootShellViewController: UIViewController {
         sidebar.setSections(sections)
     }
 
-    /// Re-points every cached hosting controller at a freshly built root so
-    /// content tracks TVSidebarView's state. The type check runs before `build`
-    /// because this fires on every TVSidebarView update and a UIKit tab needs none.
-    func refreshContentRoots(_ build: (SidebarTab) -> UIViewController?) {
-        for tab in contentVCs.keys {
-            guard let host = contentVCs[tab] as? RootShellHostingController,
-                  let fresh = build(tab) else { continue }
-            host.adoptRoot(from: fresh)
+    /// Gives every cached hosting controller a fresh root so content tracks TVSidebarView's
+    /// state. Never builds a throwaway controller: this runs on every SwiftUI update (RIVULET-3L).
+    func refreshContentRoots(_ refresh: (SidebarTab, RootShellHostingController) -> Void) {
+        for (tab, vc) in contentVCs {
+            guard let host = vc as? RootShellHostingController else { continue }
+            refresh(tab, host)
         }
     }
 
@@ -272,6 +279,8 @@ final class RootShellViewController: UIViewController {
     private func expandSidebar(aimAt tab: SidebarTab? = nil) {
         guard !sidebar.isExpanded, !interactionBlocked else { return }
         sidebarExitGesture = nil
+        // A tab change may follow: have Home's Continue Watching current before it shows.
+        Task { await PlexDataStore.shared.refreshContinueWatchingIfStale() }
         sidebar.setExpanded(true, animated: true, aimAt: tab)
         updateChromeVisibility()
         setNeedsFocusUpdate()

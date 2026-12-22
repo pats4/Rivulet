@@ -343,6 +343,18 @@ final class AetherPlayer: PlayerProtocol {
             .sink { [weak self] _ in self?.refreshASSTrack() }
             .store(in: &cancellables)
 
+        // Matroska fonts land after load() returns (7.75.0), so rebuild the libass track when they do.
+        engine.$fontAttachments
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] fonts in
+                guard let self else { return }
+                self.assFonts = fonts.map { LibassRenderer.Font(name: $0.filename, data: $0.data) }
+                self.assTrack = nil
+                self.refreshASSTrack()
+            }
+            .store(in: &cancellables)
+
         engine.$activeAudioTrackIndex
             .receive(on: DispatchQueue.main)
             .sink { [weak self] id in
@@ -797,12 +809,28 @@ final class AetherPlayer: PlayerProtocol {
                             onSoftwareRoute: isOnSoftwareRoute,
                             presentsDolbyVision: engine.videoFormat == .dolbyVision,
                             presentsHDR: engine.videoFormat != .sdr,
-                            panelSupportsDolbyVision: AetherEngine.displayCapabilities.supportsDolbyVision)
+                            panelSupportsDolbyVision: Self.displaySupportsDolbyVision)
     }
+    /// The Dolby Vision setting in use, for a Profile 7 source; nil for any other.
+    var dolbyVisionProfile7Mode: DolbyVisionProfile7Mode? { engine.sourceDVProfile == 7 ? appliedDolbyVisionMode : nil }
     /// FEL or MEL for the current Profile 7 load, probed after it starts; nil otherwise.
     private(set) var dolbyVisionEnhancementLayer: DolbyVisionLayerType?
     private var enhancementLayerURL: URL?
     var sourceVideoCodecName: String? { engine.sourceVideoCodecName }
+    /// The Details pane's engine facts; the caller adds the rows only its app has.
+    var detailsHost: PlaybackDetails.Host {
+        let hdr: PlaybackDetails.HDRFormat? = switch engine.sourceVideoFormat {
+        case .hdr10: .hdr10
+        case .hdr10Plus: .hdr10Plus
+        case .hlg: .hlg
+        case .sdr, .dolbyVision: nil
+        }
+        return PlaybackDetails.Host(
+            dolbyVision: dolbyVisionPlayback, enhancementLayer: dolbyVisionEnhancementLayer,
+            profile7Mode: dolbyVisionProfile7Mode, upscale: upscaleSummary,
+            dvProfile: engine.sourceDVProfile, dvBLCompatID: engine.sourceDVBLCompatID, hdr: hdr,
+            bitDepth: engine.sourceVideoStreamFormat?.bitDepth, colorMatrix: engine.sourceVideoStreamFormat?.matrix)
+    }
     /// "720p → 1080p (ML)" while the upscale stage runs; nil when it never started.
     var upscaleSummary: String? {
         guard let status = engine.activeUpscale else { return nil }
@@ -818,15 +846,29 @@ final class AetherPlayer: PlayerProtocol {
     private var avCapture: LiveAVCapture?
     private var avCaptureTask: Task<Void, Never>?
     /// Which capture holds the engine's global log handler.
-    private static var engineLogCapture: LiveAVCapture?
+    nonisolated(unsafe) private static var engineLogCapture: LiveAVCapture?
+    /// The current VOD session's engine log tail, attached to the failure event
+    /// so the engine's own line names the failing arm (RIVULET-70). Both feeds
+    /// are @unchecked Sendable with internal locks; replaced per VOD load.
+    nonisolated(unsafe) private static var engineLogTail: EngineLogTail?
+
+    /// One router for the single global handler, so a live capture and a VOD
+    /// tail never clobber each other.
+    private static func installEngineLogHandler() {
+        EngineLog.handler = { @Sendable line in
+            engineLogCapture?.ingest(line: line)
+            engineLogTail?.ingest(line)
+        }
+    }
+
+    /// The engine's recent lines from the current VOD load, for diagnostics.
+    var engineLogTailLines: [String] { Self.engineLogTail?.tail ?? [] }
 
     private func startAVCapture(url: URL) {
         let capture = LiveAVCapture(url: url)
         avCapture = capture
         Self.engineLogCapture = capture
-        // @Sendable, so neither closure is inferred main-actor: the engine
-        // calls both on its own threads.
-        EngineLog.handler = { @Sendable line in capture.ingest(line: line) }
+        Self.installEngineLogHandler()
         engine.setSoftwareVideoFrameTimeObserver { @Sendable time in
             capture.frame(pts: time.presentation.seconds)
         }
@@ -841,9 +883,11 @@ final class AetherPlayer: PlayerProtocol {
         avCapture = nil
         engine.setSoftwareVideoFrameTimeObserver(nil)
         if Self.engineLogCapture === capture {
-            // ponytail: one global handler; a second fullscreen join replaces it.
-            EngineLog.handler = nil
             Self.engineLogCapture = nil
+        }
+        // The handler outlives the capture while a VOD tail still reads it.
+        if Self.engineLogCapture == nil, Self.engineLogTail == nil {
+            EngineLog.handler = nil
         }
         if let sample = capture.sample() { LiveAVTelemetry.report(sample) }
     }
@@ -881,6 +925,10 @@ final class AetherPlayer: PlayerProtocol {
                 isLive: true,
                 // ~30-minute DVR rewind window (engine retains it disk-backed).
                 dvrWindowSeconds: role == .fullscreen ? 1800 : 120,
+                // The host owns the resume clamp (#926): a tune's first play()
+                // must not move the playhead; only a resume after a real pause
+                // clamps, in the player's resume path.
+                clampsLiveResumeToWindow: false,
                 nativeRemoteHLS: nativeRemoteHLS,
                 preserveASSMarkup: true,
                 probesize: 5 * 1024 * 1024,
@@ -992,7 +1040,7 @@ final class AetherPlayer: PlayerProtocol {
 
     /// Whether audio is leaving this device for an AirPlay receiver.
     private static func isWirelessAudioRoute() -> Bool {
-        AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
+        AudioRouteCache.current.isAirPlay
     }
 
     /// How long a software-route live join holds for a wireless receiver: the
@@ -1000,7 +1048,7 @@ final class AetherPlayer: PlayerProtocol {
     /// useful still gets the typical two seconds and a bad reading cannot
     /// stall the join.
     private static func wirelessAudioPrimeSeconds() -> Double {
-        let reported = AVAudioSession.sharedInstance().outputLatency
+        let reported = AudioRouteCache.current.outputLatency
         guard reported > 0.2 else { return 2.0 }
         return min(max(reported, 1.0), 3.0)
     }
@@ -1046,8 +1094,11 @@ final class AetherPlayer: PlayerProtocol {
         StereoWithSubwoofer.isOn() ? AudioShaping(maxChannels: 2, lfeMixDB: StereoWithSubwoofer.lfeMixDB) : AudioShaping()
     }
 
-    /// Profile 7 FEL composition; absent = on.
-    static let dolbyVisionFELKey = "dolbyVisionFEL"
+    /// Whether the TV takes Dolby Vision; the Dolby Vision setting shows only then.
+    static var displaySupportsDolbyVision: Bool { AetherEngine.displayCapabilities.supportsDolbyVision }
+
+    /// The Dolby Vision Profile 7 mode the current load applied; nil before the first load.
+    private(set) var appliedDolbyVisionMode: DolbyVisionProfile7Mode?
 
     /// Engine traits only a self-built app carries (#609, Scripts/enthusiast-build.py).
     static let buildsFEL = AetherEngine.OptionalComponent.dualLayerDolbyVision.isBuiltIn
@@ -1203,16 +1254,21 @@ final class AetherPlayer: PlayerProtocol {
             // way whichever surface plays it (VOD recordings/rips included).
             teletextPage: Self.regionTeletextPage()
         )
+        options.sourceOpenPolicy = SourceOpenBudget.policy
         // Settings → Playback → Height Speakers: TrueHD Atmos and DTS:X keep their heights as a
         // rendered bed (lossless PCM, APAC on AirPlay) instead of 7.1 without them.
         if Self.buildsHeightAudio,
            let layout = SpatialSpeakerLayout(rawValue: UserDefaults.standard.string(forKey: Self.heightSpeakersKey) ?? "") {
             options.objectAudioRendering = .render(layout)
         }
-        // Profile 7 FEL composes both layers (#345). The engine doesn't check the panel,
-        // so keep the native route where the TV can't show Dolby Vision.
-        let felOn = UserDefaults.standard.object(forKey: Self.dolbyVisionFELKey) as? Bool ?? true
-        options.preferDualLayerDolbyVision = Self.buildsFEL && felOn && AetherEngine.displayCapabilities.supportsDolbyVision
+        // Settings > Playback > Dolby Vision (#811). The engine doesn't check the panel for the
+        // dual-layer route, so keep the native route where the TV can't show Dolby Vision.
+        let dvMode = DolbyVisionProfile7Mode.current()
+        let dv = dvMode.hostValues(dualLayerBuilt: Self.buildsFEL)
+        appliedDolbyVisionMode = dvMode
+        options.foldsDolbyVisionFEL = dv.foldsCurves
+        options.dolbyVisionHandling = dv.baseLayerOnly ? .baseLayerOnlyForProfile7 : .automatic
+        options.preferDualLayerDolbyVision = dv.dualLayer && Self.displaySupportsDolbyVision
         // The engine takes it only for SDR below 1080p and switches it off if it can't keep up.
         options.upscalesLowResolutionVideo = UserDefaults.standard.bool(forKey: Self.upscaleKey)
         options.audioDelaySeconds = AudioSync.seconds()
@@ -1242,6 +1298,10 @@ final class AetherPlayer: PlayerProtocol {
         dropFrameExtractor()
         userIntendsToPlay = true
         pendingReloadSince = nil
+        // Fresh per load: the engine's lines name the failing arm of a later
+        // failure, which the error itself does not carry (RIVULET-70).
+        Self.engineLogTail = EngineLogTail()
+        Self.installEngineLogHandler()
         do {
             // Opens on the host's audio pick. Switching once the engine lists its tracks rebuilds
             // the load before its display handshake ends, and the rebuild serves Dolby Vision as
@@ -1483,7 +1543,7 @@ final class AetherPlayer: PlayerProtocol {
         }
         audioTapOwner += 1
         let owner = audioTapOwner
-        continuation.onTermination = { _ in
+        continuation.onTermination = { [weak self] _ in
             task.cancel()
             // A newer stream may already own the engine's one tap; only the latest removes it.
             Task { @MainActor [weak self] in
@@ -1633,12 +1693,6 @@ final class AetherPlayer: PlayerProtocol {
         engine.liveSourceReset.eraseToAnyPublisher()
     }
 
-    /// Seconds skipped when resuming a paused live session whose rewind window
-    /// had already dropped the paused position.
-    var liveResumeSkips: AnyPublisher<Double, Never> {
-        engine.liveResumeClamped.map(\.skippedSeconds).eraseToAnyPublisher()
-    }
-
     /// The DVB teletext page captions come from; nil means the engine's
     /// auto-detect. Changing it re-decodes at once.
     var teletextPage: Int? { engine.teletextPage }
@@ -1741,105 +1795,6 @@ final class AetherPlayer: PlayerProtocol {
             audioBridgeLiveBytes: t?.audioBridgeLiveBytes,
             rssMb: t?.rssMb
         )
-    }
-}
-
-/// Full "stats for nerds" snapshot for the Info popup's Advanced tab. An
-/// app-side wrapper so the view layer never depends
-/// on the engine's own `LiveTelemetry` type. Every field is optional and
-/// path-asymmetric: e.g. `observedFps` is nil on the native/AVPlayer path,
-/// `droppedFrameCount` / `avSyncGapMs` / `forwardBufferSeconds` are nil on the
-/// software path. The Advanced view renders only the non-nil rows.
-///
-/// The init defaults every field to nil so both the engine mapping and tests
-/// can name just the fields they care about.
-struct AetherAdvancedStats {
-    // Decoder identity (from engine.activeVideoDecoder / activeAudioDecoder).
-    let backend: String?
-    let audioBridge: String?
-    /// How the session's audio reaches the renderer, mapped from the engine's
-    /// own `audioDelivery`. Worth a row of its own because `audioBridge` names
-    /// a decoder and this names a FATE: "Video only" here is the engine saying
-    /// the source has audio it could not deliver, which no decoder label shows.
-    let audioDelivery: String?
-    // Enthusiast telemetry.
-    let instantBitrateMbps: Double?
-    let averageBitrateMbps: Double?
-    let audioBridgeBitrateMbps: Double?
-    let observedFps: Double?
-    let droppedFrameCount: Int?
-    let forwardBufferSeconds: Double?
-    let cachedBytes: Int64?
-    let networkThroughputMbps: Double?
-    let networkTransferredBytes: Int64?
-    let avSyncGapMs: Double?
-    // Engine internals.
-    let producerRestartCount: Int?
-    let muxedBytesLifetime: Int64?
-    let serverBytesSentLifetime: Int64?
-    let serverRequestCount: Int?
-    let demuxerBytesFetched: Int64?
-    let audioBridgeLiveBytes: Int?
-    let rssMb: Int?
-
-    init(
-        backend: String? = nil,
-        audioBridge: String? = nil,
-        audioDelivery: String? = nil,
-        instantBitrateMbps: Double? = nil,
-        averageBitrateMbps: Double? = nil,
-        audioBridgeBitrateMbps: Double? = nil,
-        observedFps: Double? = nil,
-        droppedFrameCount: Int? = nil,
-        forwardBufferSeconds: Double? = nil,
-        cachedBytes: Int64? = nil,
-        networkThroughputMbps: Double? = nil,
-        networkTransferredBytes: Int64? = nil,
-        avSyncGapMs: Double? = nil,
-        producerRestartCount: Int? = nil,
-        muxedBytesLifetime: Int64? = nil,
-        serverBytesSentLifetime: Int64? = nil,
-        serverRequestCount: Int? = nil,
-        demuxerBytesFetched: Int64? = nil,
-        audioBridgeLiveBytes: Int? = nil,
-        rssMb: Int? = nil
-    ) {
-        self.backend = backend
-        self.audioBridge = audioBridge
-        self.audioDelivery = audioDelivery
-        self.instantBitrateMbps = instantBitrateMbps
-        self.averageBitrateMbps = averageBitrateMbps
-        self.audioBridgeBitrateMbps = audioBridgeBitrateMbps
-        self.observedFps = observedFps
-        self.droppedFrameCount = droppedFrameCount
-        self.forwardBufferSeconds = forwardBufferSeconds
-        self.cachedBytes = cachedBytes
-        self.networkThroughputMbps = networkThroughputMbps
-        self.networkTransferredBytes = networkTransferredBytes
-        self.avSyncGapMs = avSyncGapMs
-        self.producerRestartCount = producerRestartCount
-        self.muxedBytesLifetime = muxedBytesLifetime
-        self.serverBytesSentLifetime = serverBytesSentLifetime
-        self.serverRequestCount = serverRequestCount
-        self.demuxerBytesFetched = demuxerBytesFetched
-        self.audioBridgeLiveBytes = audioBridgeLiveBytes
-        self.rssMb = rssMb
-    }
-
-    /// True when every display field is nil (no decoder labels yet AND no
-    /// telemetry). The Advanced view shows a single "Gathering stats…" line
-    /// in that case rather than a blank tab.
-    var isEmpty: Bool {
-        backend == nil && audioBridge == nil
-            && instantBitrateMbps == nil && averageBitrateMbps == nil
-            && audioBridgeBitrateMbps == nil && observedFps == nil
-            && droppedFrameCount == nil && forwardBufferSeconds == nil
-            && cachedBytes == nil && networkThroughputMbps == nil
-            && networkTransferredBytes == nil && avSyncGapMs == nil
-            && producerRestartCount == nil && muxedBytesLifetime == nil
-            && serverBytesSentLifetime == nil && serverRequestCount == nil
-            && demuxerBytesFetched == nil && audioBridgeLiveBytes == nil
-            && rssMb == nil
     }
 }
 

@@ -243,11 +243,13 @@ private struct MacTileHover: ViewModifier {
 /// Opens a title's detail on click or Return, with the item menu on right-click.
 struct MacTileButton<Content: View>: View {
     let item: MediaItem
+    /// What a click opens instead of `item`: Discover opens your own copy of a TMDB title.
+    var opens: MediaItem? = nil
     @ViewBuilder let content: () -> Content
     @Environment(\.macOpen) private var open
 
     var body: some View {
-        Button { open(.detail(item)) } label: { content() }
+        Button { open(.detail(opens ?? item)) } label: { content() }
             .buttonStyle(.plain)
             .macContextMenu(item)
     }
@@ -639,7 +641,11 @@ struct MacServerFailureBanner: View {
 struct MacErrorView: View {
     let title: LocalizedStringKey
     let message: String
+    /// Home and Library also offer the Downloads list when there is something in it.
+    var offersDownloads = false
     let retry: () async -> Void
+    @ObservedObject private var downloads = DownloadCenter.shared
+    @Environment(\.macSelect) private var select
 
     var body: some View {
         ContentUnavailableView {
@@ -648,6 +654,9 @@ struct MacErrorView: View {
             Text(message)
         } actions: {
             Button("Retry") { Task { await retry() } }
+            if offersDownloads, !downloads.visibleRecords.isEmpty {
+                Button("Go to Downloads") { select(.downloads) }
+            }
         }
     }
 }

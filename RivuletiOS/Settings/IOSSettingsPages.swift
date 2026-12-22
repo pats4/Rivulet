@@ -6,14 +6,50 @@ import SwiftUI
 /// Account > Library.
 struct IOSLibrarySettingsView: View {
     @EnvironmentObject private var browse: BrowseStore
+    @ObservedObject private var music = MusicLibraries.shared
     @AppStorage(IOSLibrarySettingsView.showPlaylistsKey) private var showPlaylists = true
     /// The tvOS sidebar's key, so sync and a shared profile agree.
     @AppStorage("showFavoritesTab") private var showFavorites = false
+    @AppStorage(IOSSecondTab.key) private var secondTab = IOSSecondTab.discover
+    @AppStorage(IOSSecondTab.titleKey) private var secondTabTitle = ""
+    @AppStorage(IOSSecondTab.iconKey) private var secondTabIcon = ""
 
     static let showPlaylistsKey = "iosShowPlaylists"
 
+    /// The libraries not hidden, music included, in the Library tab's order.
+    private var tabLibraries: [MediaLibrary] {
+        SidebarLibraryOrder.arranged((browse.shownLibraries + browse.shownMusic(music.libraries)).sidebarOrder(servers: browse.providerOrder),
+                                     order: browse.libraryOrder)
+    }
+
+    /// Keeps the picked library's name and symbol for the tab bar to show while it loads at launch.
+    private var secondTabChoice: Binding<String> {
+        Binding(get: { secondTab }, set: { id in
+            secondTab = id
+            let library = tabLibraries.first { IOSSecondTab.id($0) == id }
+            secondTabTitle = library.map { browse.labels.title($0.title, providerID: $0.providerID) } ?? ""
+            secondTabIcon = library.map { IOSSecondTab.icon($0, isMusic: music.libraries.contains($0)) } ?? ""
+        })
+    }
+
     var body: some View {
         Form {
+            Section {
+                Picker("Second Tab", selection: secondTabChoice) {
+                    Text("Discover").tag(IOSSecondTab.discover)
+                    Text("Watchlist").tag(IOSSecondTab.watchlist)
+                    ForEach(tabLibraries, id: \.self) { library in
+                        Text(verbatim: browse.labels.title(library.title, providerID: library.providerID))
+                            .tag(IOSSecondTab.id(library))
+                    }
+                    // A library that is hidden or not loaded yet stays named until another is picked.
+                    if secondTab != IOSSecondTab.discover, secondTab != IOSSecondTab.watchlist, !tabLibraries.contains(where: { IOSSecondTab.id($0) == secondTab }) {
+                        Text(verbatim: secondTabTitle).tag(secondTab)
+                    }
+                }
+            } footer: {
+                Text("The tab next to Home: Discover, your Watchlist, or any of your libraries.")
+            }
             Section {
                 Toggle("Playlists", isOn: $showPlaylists)
             } footer: {
@@ -24,21 +60,6 @@ struct IOSLibrarySettingsView: View {
                     Toggle("Favorites", isOn: $showFavorites)
                 } footer: {
                     Text("Lists your favorite movies and shows from every server under Library.")
-                }
-            }
-            let libraries = (browse.libraries + browse.photoLibraries).sidebarOrder(servers: browse.providerOrder)
-            if !libraries.isEmpty {
-                Section {
-                    ForEach(libraries) { library in
-                        Toggle(isOn: Binding(get: { browse.isSidebarLibraryShown(library) },
-                                             set: { browse.setSidebarLibrary(library, shown: $0) })) {
-                            Text(verbatim: browse.labels.title(library.title, providerID: library.providerID))
-                        }
-                    }
-                } header: {
-                    Text("Libraries")
-                } footer: {
-                    Text("Hidden libraries stay on the server and are left out of Library and Home.")
                 }
             }
         }
@@ -64,6 +85,7 @@ struct IOSPlaybackSettingsView: View {
     @AppStorage(StreamingQuality.awayKey) private var awayQuality = StreamingQuality.awayDefault
     @AppStorage(AetherPlayer.upscaleKey) private var upscales = false
     @AppStorage(StereoWithSubwoofer.key) private var stereoWithSubwoofer = false
+    @AppStorage(DolbyVisionProfile7Mode.key) private var dolbyVisionMode = DolbyVisionProfile7Mode.foldCurves
     /// Bumped on every track-intent write: `TrackIntentStore` is not observable.
     @State private var trackRevision = 0
 
@@ -119,6 +141,16 @@ struct IOSPlaybackSettingsView: View {
                 Text("Sharpens video smaller than your screen with Apple's machine learning upscaler. Uses more power, and stops on its own if the device can't keep up. HDR and Dolby Vision play as before.")
             }
 
+            if AetherPlayer.displaySupportsDolbyVision {
+                Section {
+                    Picker("Dolby Vision", selection: $dolbyVisionMode) {
+                        ForEach(DolbyVisionProfile7Mode.choices(dualLayerBuilt: false), id: \.self) { Text($0.title).tag($0) }
+                    }
+                } footer: {
+                    Text("FEL Curves adds the enhancement layer's brightness to Profile 7, Standard plays it as Profile 8.1, and HDR10 plays its HDR10 base layer.")
+                }
+            }
+
             Section {
                 Toggle("Stereo with Subwoofer", isOn: $stereoWithSubwoofer)
             } footer: {
@@ -128,7 +160,7 @@ struct IOSPlaybackSettingsView: View {
             Section {
                 Toggle("Community Markers", isOn: $useIntroDB)
             } footer: {
-                Text("Fills in intro and credits markers that Plex is missing, from introdb.app. Only the show’s IMDb ID and episode number are sent.")
+                Text("Fills in intro and credits markers that Plex is missing, from introdb.app and TheIntroDB. Only the show’s IMDb ID and episode number are sent.")
             }
         }
         .navigationTitle("Playback")
@@ -190,16 +222,16 @@ struct IOSPlaybackSettingsView: View {
 
 /// Account > Downloads: quality, cellular, storage and Delete All.
 struct IOSDownloadSettingsView: View {
-    @AppStorage(IOSDownloadCenter.qualityKey) private var quality = StreamingQuality.original
-    @AppStorage(IOSDownloadTransfer.cellularKey) private var overCellular = false
-    @EnvironmentObject private var downloads: IOSDownloadCenter
+    @AppStorage(DownloadCenter.qualityKey) private var quality = StreamingQuality.original
+    @AppStorage(DownloadTransfer.cellularKey) private var overCellular = false
+    @EnvironmentObject private var downloads: DownloadCenter
     @State private var confirmingDeleteAll = false
 
     var body: some View {
         Form {
             Section {
                 Picker("Download Quality", selection: $quality) {
-                    ForEach(IOSDownloadCenter.qualityChoices, id: \.self) { Text($0.label).tag($0) }
+                    ForEach(DownloadCenter.qualityChoices, id: \.self) { Text($0.label).tag($0) }
                 }
             } footer: {
                 VStack(alignment: .leading, spacing: 6) {
