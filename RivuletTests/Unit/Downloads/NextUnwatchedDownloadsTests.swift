@@ -4,7 +4,7 @@
 import XCTest
 @testable import Rivulet
 
-/// Download Next picks a show's next unwatched episodes, from where the viewer is.
+/// A show's next unwatched episodes, from where the viewer is.
 @MainActor
 final class NextUnwatchedDownloadsTests: XCTestCase {
     private func episode(_ id: String, season: Int = 1, number: Int, played: Bool = false,

@@ -81,7 +81,11 @@ final class IOSDownloadCenter: ObservableObject {
             .store(in: &cancellables)
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let away = NetworkPathMonitor.isAway(path)
-            Task { @MainActor in await self?.networkChanged(away: away) }
+            let online = path.status == .satisfied
+            Task { @MainActor in
+                await self?.networkChanged(away: away)
+                if online { await IOSShowSyncCenter.shared.refresh() }
+            }
         }
         pathMonitor.start(queue: DispatchQueue(label: "rivulet.downloads.path"))
     }
@@ -122,6 +126,7 @@ final class IOSDownloadCenter: ObservableObject {
             ensureTicking()
             await networkChanged(away: NetworkPathMonitor.shared.isAwayPath)
             await drainRemovals()
+            await IOSShowSyncCenter.shared.refresh()
         }
     }
 
@@ -136,10 +141,30 @@ final class IOSDownloadCenter: ObservableObject {
 
     /// The current profile's downloads; all of them when there are no profiles.
     var visibleRecords: [DownloadRecord] {
-        let accounts = Dictionary(uniqueKeysWithValues: registry.secondaryProviders.filter { $0.kind != .plex }
+        DownloadRules.visible(records, profileID: currentProfileID,
+                              restricted: PlexUserProfileManager.shared.isRestrictedProfile, signedInAccounts: signedInAccounts)
+    }
+
+    /// Each signed-in Jellyfin and Emby server's account.
+    var signedInAccounts: [String: String] {
+        Dictionary(uniqueKeysWithValues: registry.secondaryProviders.filter { $0.kind != .plex }
             .compactMap { provider in provider.accountID.map { (provider.id, $0) } })
-        return DownloadRules.visible(records, profileID: currentProfileID,
-                                     restricted: PlexUserProfileManager.shared.isRestrictedProfile, signedInAccounts: accounts)
+    }
+
+    /// The signed-in server a download key names, nil while it is signed out or not known yet.
+    func provider(forDownloadKey key: String) -> (any MediaProvider)? {
+        guard key.hasPrefix("plex:") else { return registry.provider(for: key) }
+        guard let machineID = DownloadIdentity.plexMachineID(of: key) else { return nil }
+        return machineID == currentServerID ? registry.plexProvider : registry.provider(for: key)
+    }
+
+    /// A show's poster from its own server, with a Plex token in the header only.
+    func posterData(_ art: URL?, from provider: any MediaProvider, downloadKey key: String) async -> Data? {
+        guard let art else { return nil }
+        let url = provider.imageURL(art, width: 600, height: 900)
+        guard key.hasPrefix("plex:") else { return await fetchPlain(url) }
+        guard let token = (otherServerConfig(DownloadIdentity.plexMachineID(of: key)) ?? config())?.token else { return nil }
+        return await fetch(url, token: token)
     }
 
     /// The download of `ref`'s item, whichever server it is on.
@@ -247,25 +272,34 @@ final class IOSDownloadCenter: ObservableObject {
             records[index].metadata.viewOffset = offsetMs
         }
         if persist { save() }
+        let runtime = records[index].metadata.durationSeconds
+        let reached = WatchProgressPolicy.progress(offsetSeconds: Double(offsetMs) / 1000, runtimeSeconds: runtime) ?? 1
+        if watched {
+            IOSShowSyncCenter.shared.finished(recordID: id)
+        } else if reached < WatchProgressPolicy.completionThreshold {
+            IOSShowSyncCenter.shared.watchingAgain(recordID: id)
+        }
     }
 
     // MARK: - Actions
 
     /// Starts a download, or retries a failed one. `quality` (else the Download Quality setting) applies to
     /// Plex only: it converts on the server, while Jellyfin and Emby always send the original file.
-    func download(_ item: MediaItem, quality: StreamingQuality? = nil) {
+    /// Returns the new record's id, nil when there already was one or it can't be downloaded.
+    @discardableResult
+    func download(_ item: MediaItem, quality: StreamingQuality? = nil) -> String? {
         guard manifestReadable, IOSDownloadGate.canDownload(item.ref),
-              let key = DownloadIdentity.providerID(for: item.ref, selectedPlexMachineID: currentServerID) else { return }
+              let key = DownloadIdentity.providerID(for: item.ref, selectedPlexMachineID: currentServerID) else { return nil }
         let plexMachineID = DownloadIdentity.plexMachineID(of: key)
         let provider = registry.provider(for: item.ref.providerID)
         if key.hasPrefix("plex:") {
-            guard (plexMachineID.flatMap { $0 == currentServerID ? nil : otherServerConfig($0) } ?? config()) != nil else { return }
+            guard (plexMachineID.flatMap { $0 == currentServerID ? nil : otherServerConfig($0) } ?? config()) != nil else { return nil }
         } else if provider == nil {
-            return
+            return nil
         }
         if let existing = record(for: item.ref) {
             if case .failed = existing.state { retry(recordID: existing.id) }
-            return
+            return nil
         }
         // Auto has no meaning offline, so anything but a step is Original.
         var chosen = StreamingQuality.original
@@ -273,13 +307,15 @@ final class IOSDownloadCenter: ObservableObject {
             ?? UserDefaults.standard.string(forKey: Self.qualityKey).flatMap(StreamingQuality.init(rawValue:)) {
             chosen = .step(step)
         }
-        records.append(DownloadRecord(
+        let added = DownloadRecord(
             providerID: key, profileID: currentProfileID, accountID: key.hasPrefix("plex:") ? nil : provider?.accountID,
             itemID: item.ref.itemID, quality: chosen.rawValue, state: .waitingForServer,
             item: item.storedForDownload(providerID: key),
-            metadata: key.hasPrefix("plex:") ? item.plexStub : ProviderPlaybackMetadata.listing(item: item)))
+            metadata: key.hasPrefix("plex:") ? item.plexStub : ProviderPlaybackMetadata.listing(item: item))
+        records.append(added)
         save()
         ensureTicking()
+        return added.id
     }
 
     /// Every episode of a season, started together so the session queues them at once.
@@ -289,22 +325,6 @@ final class IOSDownloadCenter: ObservableObject {
         for episode in episodes.sorted(by: { ($0.episodeNumber ?? 0) < ($1.episodeNumber ?? 0) }) {
             download(episode, quality: quality)
         }
-    }
-
-    /// A show's next unwatched episodes (`DownloadRules.nextUnwatched`). One already on the device is
-    /// left as it is and a failed one retried, so asking again tops the show up. Returns how many it picked.
-    func downloadNextUnwatched(of show: MediaItem, quality: StreamingQuality? = nil) async throws -> Int {
-        guard let provider = registry.provider(for: show.ref.providerID) else { throw MediaProviderError.unreachable }
-        // Both at once; without On Deck the pick starts at the episode in progress.
-        async let detail = try? await provider.fullDetail(for: show.ref)
-        async let episodes = try await provider.allEpisodes(of: show.ref)
-        let all = try await episodes
-        let onDeck = (await detail)?.nextEpisode
-        let picks = DownloadRules.nextUnwatched(in: all, onDeck: onDeck, count: DownloadRules.nextUnwatchedCount)
-        for episode in picks {
-            download(episode, quality: quality)
-        }
-        return picks.count
     }
 
     func retry(recordID id: String) {
@@ -340,8 +360,10 @@ final class IOSDownloadCenter: ObservableObject {
     }
 
     /// Cancels or removes a download: its task, files, resume data, record and server queue item.
-    func delete(recordID id: String) {
+    /// `bySync` is a show sync's own cleanup; any other delete is the viewer's, and a sync respects it.
+    func delete(recordID id: String, bySync: Bool = false) {
         guard let record = record(id) else { return }
+        if !bySync { IOSShowSyncCenter.shared.viewerDeleted(record) }
         records.removeAll { $0.id == id }
         activeTasks[id] = nil
         save()
@@ -761,6 +783,7 @@ final class IOSDownloadCenter: ObservableObject {
         }
         ensureTicking()
         await drainRemovals()
+        await IOSShowSyncCenter.shared.refresh()
     }
 
     /// The path or the cellular setting changed: show or lift Waiting for Wi-Fi, and move

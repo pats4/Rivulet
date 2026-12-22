@@ -25,8 +25,10 @@ struct IOSPlexActions {
     var setWatchlisted: (MediaItem, Bool) -> Void = { _, _ in }
     /// Adds a movie or show to Favorites on its server, or removes it.
     var setFavorite: (MediaItem, Bool) -> Void = { _, _ in }
-    /// A movie or episode, every episode of a season, or a show's next unwatched episodes.
+    /// A movie or episode, or every episode of a season.
     var download: (MediaItem) -> Void = { _ in }
+    /// Opens Sync Show for a show.
+    var syncShow: (MediaItem) -> Void = { _ in }
     /// A trailer or extra from a title's page.
     var playExtra: (MediaItemDetail.Extra) -> Void = { _ in }
     var refreshMetadata: (MediaItem) -> Void = { _ in }
@@ -62,6 +64,7 @@ private struct IOSPlexActionHost: ViewModifier {
     @State private var newPlaylistSeed: MediaItem?
     @State private var newPlaylistName = ""
     @State private var pendingDelete: (item: MediaItem, message: String)?
+    @State private var syncing: MediaItem?
 
     func body(content: Content) -> some View {
         content
@@ -102,6 +105,7 @@ private struct IOSPlexActionHost: ViewModifier {
                     run(String(localized: "Couldn't Update Favorites")) { try await browse.setFavorite(on, item: item) }
                 },
                 download: download,
+                syncShow: { syncing = $0 },
                 playExtra: playExtra,
                 refreshMetadata: { item in
                     run(String(localized: "Couldn't Refresh Metadata")) { try await browse.refreshMetadata(item) }
@@ -112,6 +116,7 @@ private struct IOSPlexActionHost: ViewModifier {
                 preparingID: preparingID
             ))
             .navigationDestination(item: $pushed) { IOSPlexDetailView(item: $0).iosPlexActionHost() }
+            .sheet(item: $syncing) { IOSShowSyncSheet(show: $0, sync: IOSShowSyncCenter.shared.sync(for: $0.ref)) }
             .alert("New Playlist", isPresented: Binding(get: { newPlaylistSeed != nil },
                                                         set: { if !$0 { newPlaylistSeed = nil } })) {
                 TextField("Playlist Name", text: $newPlaylistName)
@@ -250,13 +255,6 @@ private struct IOSPlexActionHost: ViewModifier {
         }
         if item.kind == .season {
             run(String(localized: "Couldn't Download Season")) { try await downloads.downloadSeason(item) }
-        } else if item.kind == .show {
-            run(String(localized: "Couldn't Download")) {
-                if try await downloads.downloadNextUnwatched(of: item) == 0 {
-                    failure = (String(localized: "Nothing Unwatched"),
-                               String(localized: "There are no unwatched episodes to download."))
-                }
-            }
         } else {
             downloads.download(item)
         }
@@ -420,10 +418,8 @@ extension IOSPlexItemMenu {
                 }
             } else if item.kind == .season {
                 Button("Download Season", systemImage: "arrow.down.circle") { actions.download(item) }
-            } else if item.kind == .show {
-                // The number is DownloadRules.nextUnwatchedCount.
-                Button("Download Next 5 Episodes", systemImage: "arrow.down.circle") { actions.download(item) }
             }
+            IOSShowSyncButton(item: item)
         }
     }
 }

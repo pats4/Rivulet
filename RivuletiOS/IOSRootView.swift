@@ -186,11 +186,14 @@ struct IOSRootView: View {
         .onChange(of: showsLiveTV) { _, shows in
             if !shows, selectedTab == "live-tv" { selectedTab = "home" }
         }
+        // An episode finished or marked, here or by streaming: synced shows move on.
+        .onChange(of: browse.watchStateRevision) { Task { await IOSShowSyncCenter.shared.refresh() } }
         .onChange(of: browse.sessionGeneration) {
             librarySelection = nil
             libraryColumn = .sidebar
             libraryPath = NavigationPath()
             sidebarPaths = [:]
+            Task { await IOSShowSyncCenter.shared.refresh() }
         }
         .onChange(of: browse.libraries) { _, libraries in
             if !libraries.isEmpty, !browse.isLoadingOtherServers { dropOrphanedLibraryTab() }
